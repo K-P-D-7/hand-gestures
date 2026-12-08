@@ -9,6 +9,7 @@ CachyOS / KDE Plasma) and **Windows 10/11**.
 | Gesture | Action |
 |---|---|
 | ✌️ Hold index + middle finger out (ring finger folded) for a moment, then wave up / down. Works upright, tilted, or pointing at the screen | Scroll. Bigger waves scroll more; small finger flicks scroll a little |
+| 📖 **Reading mode** on: hold up 2 fingers / 3 or more fingers, anywhere (keep your wrists in view) | Slow steady scroll down / up, for reading articles and books. Do it with **both hands** to scroll about 6× faster. Stops when you lower your hand or change pose |
 | 🤟 Index + middle + ring finger up, swipe right / left | Next / previous tab (Ctrl+Tab), or window (Alt+Tab) |
 | 👌 Pinch index finger and thumb together briefly | Play / pause videos and music |
 | 🖐️✊🖐️✊ Open and close all five fingers twice | Stop / resume gestures |
@@ -31,11 +32,15 @@ position. It shows what the camera sees and has:
 - **Stop / Resume** button
 - **–** button minimizes it to a small round bubble (green ring = active, amber = paused).
   Click the bubble or flash four fingers twice to expand it again; drag it to move it
+- **Reading mode** toggle and **Reading speed**: 2 fingers scroll down, 3 fingers scroll up,
+  wherever your hand is (3-finger tab swiping is off while it's on)
 - Swipe mode: browser tabs (Ctrl+Tab) or windows (Alt+Tab)
 - Scroll style: smooth (pages, documents) or **one step per flick** (YouTube Shorts,
   Reels, TikTok: each flick moves exactly one video)
-- Pinch: **auto** sends the media play/pause key and, if no media player reacts (some
-  streaming sites don't register one), presses Space instead; or force either key
+- **Pinch play/pause** checkbox turns the pinch gesture off entirely
+- Pinch: **auto** pauses whatever media player is playing, or resumes the one it paused,
+  directly over D-Bus (MPRIS); with no player (some streaming sites) it presses Space.
+  Or force the media key or Space
 - Scroll speed, return lock, reverse scroll direction
 - Optional camera preview with the tracked hand points
 

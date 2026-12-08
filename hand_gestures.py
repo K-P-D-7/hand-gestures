@@ -3,6 +3,8 @@
 
 Gestures
   * 2 fingers (index + middle) up, move hand up/down  -> scroll
+    (reading mode: hold 2 fingers -> slow scroll down, 3 fingers -> slow scroll up;
+     the same with both hands -> much faster)
   * 3 fingers (index + middle + ring) swipe left/right -> previous / next tab
     (Ctrl+Shift+Tab / Ctrl+Tab, or Alt+Shift+Tab / Alt+Tab in "Windows" mode)
   * Open + close all 5 fingers twice                   -> stop / resume gestures
@@ -23,6 +25,7 @@ from collections import deque
 from pathlib import Path
 
 import cv2
+import numpy as np
 import mediapipe as mp
 from mediapipe.tasks.python import BaseOptions
 from mediapipe.tasks.python import vision
@@ -59,8 +62,27 @@ SWIPE_COOLDOWN = 0.8          # seconds between tab switches
 TOGGLE_WINDOW = 2.5           # seconds to complete open-close-open-close (or 4-finger flashes)
 THUMB_TUCKED = 0.65           # thumb tip within this many palm sizes of the palm centre = tucked
 PINCH_DISTANCE = 0.25         # thumb-index tip gap (fraction of palm size) that counts as a pinch
+PINCH_INDEX_REACH = 0.75      # index tip at least this far from the wrist (palm sizes): not a fist
 PINCH_COOLDOWN = 0.6          # seconds before another pinch can toggle again
-PINCH_HOLD = 0.2              # pinch must be held this long (s), so passing fingers don't trigger it
+PINCH_HOLD = 0.12             # pinch must be held this long (s), so passing fingers don't trigger it
+READ_START_HOLD = 0.25        # reading mode: hold 2/3 fingers this long (s) before scrolling starts
+READ_RAMP = 0.4               # ...then ease up to full reading speed over this long (s)
+READ_BOTH_HANDS = 6.0         # both hands showing the same 2/3 fingers scroll this many times faster
+READ_BOOST_TAU = 0.25         # seconds; how quickly the speed eases to/from the both-hands boost
+READ_BOTH_START = 0.1         # both hands must match this long (s) before the boost starts
+READ_BOTH_GRACE = 0.6         # ...and it survives frames where the second hand is lost this long (s)
+# Measured in a dim room (brightness ~50/255) with hands low in the frame: at 0.6 the
+# second hand was found in 0-40% of frames, at 0.35 in ~45%.
+# Reading mode direction per pose. Measured: a 3-finger hand held low in the frame
+# often reads as 4 or 5 straight fingers, so any 3+ fingers mean "up".
+READ_DIR = {"two": -1, "three": 1, "four": 1, "open": 1}
+HAND_CONFIDENCE = 0.4         # MediaPipe detection / presence / tracking confidence
+WRIST_LOW = 0.97              # wrist below this (fraction of frame height): hint to raise hands
+# Measured: in a dim room (mean brightness ~50/255) brightening found a low, partly visible
+# hand in 56% of frames where the plain image found none.
+DARK_FRAME = 80               # frames darker than this (mean, 0-255) are brightened
+BRIGHTEN = np.array([255 * (i / 255) ** 0.5 for i in range(256)], np.uint8)   # gamma 2
+SAME_HAND = 0.5               # two detections closer than this (palm sizes) are one hand, seen twice
 CROSS_HOLD = 0.6              # index fingers crossed (X) this long (s) closes the app
 CROSS_INDEX_MAX_BEND = 60     # each index finger must be roughly straight (degrees of bend)
 # 2-finger pose, as finger bend in degrees (knuckle + middle joint, 0 = straight).
@@ -263,7 +285,7 @@ def strict_two(lm):
 def classify(lm):
     palm = _d(lm[0], lm[9])
     # pinch: thumb and index tips touching, index reaching out (not curled into a fist)
-    if _d3(lm[4], lm[8]) < PINCH_DISTANCE * palm and _d(lm[8], lm[0]) > 0.9 * palm:
+    if _d3(lm[4], lm[8]) < PINCH_DISTANCE * palm and _d(lm[8], lm[0]) > PINCH_INDEX_REACH * palm:
         return "pinch"
     # two: index + middle out, ring folded; the pinky is ignored (often loosely curled)
     if _is_two(lm, strict=False):
@@ -411,6 +433,15 @@ def media_states():
         return None
 
 
+def mpris_call(name, method):
+    try:
+        subprocess.run(["busctl", "--user", "call", name, "/org/mpris/MediaPlayer2",
+                        "org.mpris.MediaPlayer2.Player", method],
+                       capture_output=True, timeout=1)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
 # --- worker thread ----------------------------------------------------------
 class GestureWorker(QThread):
     status = pyqtSignal(str)          # short status text
@@ -431,7 +462,11 @@ class GestureWorker(QThread):
         self.scroll_speed = 6000      # hi-res units per full frame height
         self.scroll_style = "smooth"  # "smooth", or "step": one wheel notch per flick (Shorts, Reels)
         self.pinch_action = "auto"    # "auto", "media" (play/pause key) or "space"
+        self.pinch_enabled = True     # pinch gesture on/off
         self.scroll = ScrollTracker()
+        self.reading = False          # reading mode: 2 fingers scroll down, 3 scroll up, steadily
+        self.read_speed = 120         # reading mode speed, hi-res wheel units per second
+        self._last_paused = []        # media players the last pinch paused
         self.preview = False
 
     def set_paused(self, value):
@@ -461,9 +496,9 @@ class GestureWorker(QThread):
                 base_options=BaseOptions(model_asset_path=str(MODEL)),
                 running_mode=vision.RunningMode.VIDEO,
                 num_hands=2,
-                min_hand_detection_confidence=0.6,
-                min_hand_presence_confidence=0.6,
-                min_tracking_confidence=0.5,
+                min_hand_detection_confidence=HAND_CONFIDENCE,
+                min_hand_presence_confidence=HAND_CONFIDENCE,
+                min_tracking_confidence=HAND_CONFIDENCE,
             ))
 
         raw_pose, raw_count, pose = None, 0, None
@@ -484,7 +519,9 @@ class GestureWorker(QThread):
         prev_pose = None
         cross_since = None
         main_wrist = None             # follow the same hand when two are in view
-        t0 = time.monotonic()
+        read_dir, read_since = 0, 0.0 # reading mode: current direction and when it began
+        both_since, both_last, boost = None, -1e9, 1.0   # both hands showing the pose; speed multiplier
+        t0 = last_frame = time.monotonic()
 
         while self.running:
             ok, img = cap.read()
@@ -494,7 +531,10 @@ class GestureWorker(QThread):
                 continue
             img = cv2.flip(img, 1)    # mirror so your right is screen right
             rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+            if rgb.mean() < DARK_FRAME:
+                rgb = cv2.LUT(rgb, BRIGHTEN)
             now = time.monotonic()
+            frame_dt, last_frame = min(now - last_frame, 0.1), now
             res = landmarker.detect_for_video(
                 mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb),
                 int((now - t0) * 1000))
@@ -529,6 +569,8 @@ class GestureWorker(QThread):
                 hands = sorted(hands, key=lambda h: (h[0].x - main_wrist[0]) ** 2
                                + (h[0].y - main_wrist[1]) ** 2)
             lm = hands[0]
+            # measured: the tracker sometimes reports one hand twice, at the same spot
+            hands = [lm] + [h for h in hands[1:] if _d(h[0], lm[0]) > SAME_HAND * _d(lm[0], lm[9])]
             main_wrist = (lm[0].x, lm[0].y)
             last_hand = now
             p = classify(lm)
@@ -546,13 +588,15 @@ class GestureWorker(QThread):
                     strict_since = now
                 strict_last = now
             if not scroll_active and strict_since is not None and strict_last == now \
-                    and now - strict_since >= SCROLL_ENTRY_HOLD and not self.paused:
+                    and now - strict_since >= SCROLL_ENTRY_HOLD and not self.paused \
+                    and not self.reading:
                 scroll_active, last_two = True, now
                 self.scroll.reset()
                 self.event.emit("Scroll mode ✌")
             if scroll_active and p == "two":
                 last_two = now
-            if pose in ("three", "four") or now - last_two >= SCROLL_HOLD or self.paused:
+            if (pose in ("three", "four") or now - last_two >= SCROLL_HOLD or self.paused
+                    or self.reading):
                 scroll_active = False
             scrolling = scroll_active
 
@@ -572,7 +616,8 @@ class GestureWorker(QThread):
                     four_events.append(now)
                 prev_pose = pose
             # --- play/pause media: pinch once ---------------------------
-            if (not scrolling and not self.paused and pose == "pinch" and pinch_armed
+            if (self.pinch_enabled and not scrolling and not self.paused and pose == "pinch"
+                    and pinch_armed
                     and now - pinch_since >= PINCH_HOLD and now - last_pinch > PINCH_COOLDOWN):
                 pinch_armed = False
                 last_pinch = now
@@ -591,8 +636,13 @@ class GestureWorker(QThread):
                 four_events.clear()
                 self.minimize_toggled.emit()
 
-            self.status.emit(("Paused · " if self.paused else "Active · ") + (pose or "…"))
-            self._emit_preview(rgb, lm)
+            label = pose or "…"
+            if self.reading and pose in READ_DIR:
+                label = "reading " + ("↓" if pose == "two" else "↑") + (" fast" if boost > 2 else "")
+            if lm[0].y > WRIST_LOW:
+                label += " · raise hands higher"
+            self.status.emit(("Paused · " if self.paused else "Active · ") + label)
+            self._emit_preview(rgb, lm, hands[1:])
             if self.paused:
                 self.scroll.reset()
                 swipe_hist.clear()
@@ -617,8 +667,24 @@ class GestureWorker(QThread):
                 else:
                     self.inj.scroll(amount * self.scroll_speed)
 
+            # --- reading mode: 2 fingers scroll down, 3 scroll up --------
+            want = READ_DIR.get(pose, 0) if self.reading else 0
+            if want != read_dir:
+                read_dir, read_since = want, now
+            if want and len(hands) >= 2 and READ_DIR.get(classify(hands[1])) == want:
+                if both_since is None or now - both_last > READ_BOTH_GRACE:
+                    both_since = now
+                both_last = now
+            both = (want and both_since is not None and now - both_last <= READ_BOTH_GRACE
+                    and now - both_since >= READ_BOTH_START)
+            target = READ_BOTH_HANDS if both else 1.0
+            boost += (1 - math.exp(-frame_dt / READ_BOOST_TAU)) * (target - boost)
+            if want and now - read_since >= READ_START_HOLD:
+                ramp = min(1.0, (now - read_since - READ_START_HOLD) / READ_RAMP)
+                self.inj.scroll(want * ramp * boost * self.read_speed * frame_dt)
+
             # --- swipe: three fingers -------------------------------------
-            if pose == "three":
+            if pose == "three" and not self.reading:
                 x = (lm[8].x + lm[12].x + lm[16].x) / 3
                 swipe_hist.append((now, x))
                 while swipe_hist and now - swipe_hist[0][0] > SWIPE_WINDOW:
@@ -635,21 +701,32 @@ class GestureWorker(QThread):
         landmarker.close()
 
     def _play_pause(self):
-        """Pinch action. In auto mode, send the media play/pause key; if no media
-        player reacts (many streaming sites don't register one), press Space."""
-        if self.pinch_action == "space":
-            self.inj.combo("space")
-            self.event.emit("Play / Pause (Space)")
+        """Pinch action. Auto on Linux: over D-Bus, pause every MPRIS player that is
+        playing, or resume the one paused last. Pause/Play (not a toggle) matters: a
+        browser is listed twice (itself and Plasma's browser integration), and a
+        toggle key reaching both cancels out. With no player, press Space (sites
+        that don't register a media session). On Windows auto sends the media key."""
+        if self.pinch_action == "media" or (self.pinch_action == "auto" and IS_WINDOWS):
+            self.inj.combo("playpause")
+            self.event.emit("Play / Pause ⏯")
             return
-        before = None if self.pinch_action == "media" else media_states()
-        self.inj.combo("playpause")
-        if before is not None:
-            time.sleep(0.4)
-            if media_states() == before:
-                self.inj.combo("space")
-                self.event.emit("Play / Pause (Space)")
+        if self.pinch_action == "auto":
+            states = media_states() or {}
+            playing = [n for n, s in states.items() if "Playing" in s]
+            paused = [n for n, s in states.items() if "Paused" in s]
+            if playing:
+                for n in playing:
+                    mpris_call(n, "Pause")
+                self._last_paused = playing
+                self.event.emit("Pause ⏸")
                 return
-        self.event.emit("Play / Pause ⏯")
+            if paused:
+                for n in [n for n in self._last_paused if n in paused] or paused[:1]:
+                    mpris_call(n, "Play")
+                self.event.emit("Play ▶")
+                return
+        self.inj.combo("space")
+        self.event.emit("Play / Pause (Space)")
 
     def _switch(self, right):
         mod = "alt" if self.mode == "windows" else "ctrl"
@@ -660,13 +737,16 @@ class GestureWorker(QThread):
         what = "window" if self.mode == "windows" else "tab"
         self.event.emit(f"{'Next' if right else 'Previous'} {what} {'→' if right else '←'}")
 
-    def _emit_preview(self, rgb, lm):
+    def _emit_preview(self, rgb, lm, others=()):
         if not self.preview:
             return
         small = cv2.resize(rgb, (192, 144))
         if lm is not None:
             for pt in lm:
                 cv2.circle(small, (int(pt.x * 192), int(pt.y * 144)), 2, (0, 255, 120), -1)
+        for other in others:          # second hand in orange
+            for pt in other:
+                cv2.circle(small, (int(pt.x * 192), int(pt.y * 144)), 2, (255, 150, 0), -1)
         h, w, _ = small.shape
         self.frame.emit(QImage(small.data, w, h, 3 * w, QImage.Format.Format_RGB888).copy())
 
@@ -702,6 +782,7 @@ class MiniBubble(QWidget):
                          | Qt.WindowType.Tool)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setFixedSize(self.SIZE, self.SIZE)
+        self.setWindowOpacity(0.25)   # barely visible while minimized
         self.setToolTip("Hand Gestures: click or flash 4 fingers twice to expand")
         self.on_expand = on_expand
         self.paused = False
@@ -715,7 +796,7 @@ class MiniBubble(QWidget):
     def paintEvent(self, ev):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        p.setPen(QPen(QColor("#e0a030" if self.paused else "#3ccf70"), 3))
+        p.setPen(QPen(QColor("#e0a030" if self.paused else "#2f8a55"), 3))
         p.setBrush(QColor("#1e1f24"))
         p.drawEllipse(2, 2, self.SIZE - 4, self.SIZE - 4)
         f = QFont()
@@ -801,12 +882,30 @@ class ControlWindow(QWidget):
         self.mode.currentIndexChanged.connect(self._mode_changed)
         lay.addWidget(self.mode)
 
+        self.reading_cb = QCheckBox("Reading mode: 2 fingers ↓, 3 fingers ↑")
+        self.reading_cb.setToolTip("Hold up 2 fingers to scroll down slowly, 3 to scroll up.\n"
+                                   "3-finger tab swiping is off while this is on.")
+        self.reading_cb.toggled.connect(self._reading_changed)
+        lay.addWidget(self.reading_cb)
+        read_row = QHBoxLayout()
+        self.read_label = QLabel("Reading speed")
+        read_row.addWidget(self.read_label)
+        self.read_speed = QSlider(Qt.Orientation.Horizontal)
+        self.read_speed.setRange(20, 1200)    # hi-res wheel units per second (120 = 1 notch)
+        self.read_speed.valueChanged.connect(self._read_speed_changed)
+        read_row.addWidget(self.read_speed)
+        lay.addLayout(read_row)
+
         self.style_box = QComboBox()
         self.style_box.addItems(["Scroll: smooth (pages, documents)",
                                  "Scroll: one step per flick (Shorts, Reels)"])
         self.style_box.currentIndexChanged.connect(self._style_changed)
         lay.addWidget(self.style_box)
 
+        self.pinch_cb = QCheckBox("Pinch play/pause")
+        self.pinch_cb.setToolTip("Untick to stop the pinch gesture from pausing media")
+        self.pinch_cb.toggled.connect(self._pinch_enabled_changed)
+        lay.addWidget(self.pinch_cb)
         self.pinch_box = QComboBox()
         self.pinch_box.addItems(["Pinch: play/pause (auto)", "Pinch: media key only",
                                  "Pinch: Space key only"])
@@ -861,11 +960,17 @@ class ControlWindow(QWidget):
         self._pause_changed(self.pause.value())
         self.reverse.setChecked(s.value("reverse", "false") == "true")
         self.preview_cb.setChecked(s.value("preview", "false") == "true")
+        self.read_speed.setValue(int(s.value("read_speed", 120)))
+        self._read_speed_changed(self.read_speed.value())
+        self.reading_cb.setChecked(s.value("reading", "false") == "true")
+        self._reading_changed(self.reading_cb.isChecked())
         self._mode_changed(self.mode.currentIndex())
         self.style_box.setCurrentIndex(int(s.value("scroll_style", 0)))
         self._style_changed(self.style_box.currentIndex())
         self.pinch_box.setCurrentIndex(int(s.value("pinch_action", 0)))
         self._pinch_changed(self.pinch_box.currentIndex())
+        self.pinch_cb.setChecked(s.value("pinch_enabled", "true") == "true")
+        self._pinch_enabled_changed(self.pinch_cb.isChecked())
         self._speed_changed(self.speed.value())
         self._paused_changed(False)
         self.setFixedWidth(250)
@@ -873,6 +978,18 @@ class ControlWindow(QWidget):
             self.move(s.value("pos", type=QPoint))
 
     # settings handlers
+    def _reading_changed(self, v):
+        self.worker.reading = v
+        self.settings.setValue("reading", "true" if v else "false")
+        self.read_label.setVisible(v)
+        self.read_speed.setVisible(v)
+        self.mode.setEnabled(not v)           # 3 fingers scroll up instead of swiping
+        self.adjustSize()
+
+    def _read_speed_changed(self, v):
+        self.worker.read_speed = v
+        self.settings.setValue("read_speed", v)
+
     def _style_changed(self, i):
         self.worker.scroll_style = "step" if i == 1 else "smooth"
         self.settings.setValue("scroll_style", i)
@@ -880,6 +997,11 @@ class ControlWindow(QWidget):
     def _pinch_changed(self, i):
         self.worker.pinch_action = ("auto", "media", "space")[i]
         self.settings.setValue("pinch_action", i)
+
+    def _pinch_enabled_changed(self, v):
+        self.worker.pinch_enabled = v
+        self.pinch_box.setEnabled(v)
+        self.settings.setValue("pinch_enabled", "true" if v else "false")
 
     def _mode_changed(self, i):
         self.worker.mode = "windows" if i == 1 else "tabs"
@@ -924,7 +1046,7 @@ class ControlWindow(QWidget):
         self.btn.setObjectName("paused" if paused else "")
         self.btn.style().unpolish(self.btn)
         self.btn.style().polish(self.btn)
-        self.dot.setStyleSheet(f"color: {'#e0a030' if paused else '#3ccf70'};")
+        self.dot.setStyleSheet(f"color: {'#e0a030' if paused else '#2f8a55'};")
 
     # dragging
     def mousePressEvent(self, ev):
