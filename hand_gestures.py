@@ -9,8 +9,10 @@ Gestures
     (Ctrl+Shift+Tab / Ctrl+Tab, or Alt+Shift+Tab / Alt+Tab in "Windows" mode)
   * Open + close all 5 fingers twice                   -> stop / resume gestures
   * Pinch index finger and thumb together once         -> play / pause media (videos, music)
+    (reading mode: Alt+Tab, switch to the previous window)
   * Flash 4 fingers (thumb tucked) twice               -> minimize / expand the window
   * Cross both index fingers into an X and hold        -> close the app
+  * Middle finger up (others folded), held 1 s         -> close the app
 
 On Linux input is injected through /dev/uinput, so it works on KDE Wayland.
 On Windows it uses SendInput.
@@ -36,6 +38,7 @@ from PyQt6.QtWidgets import (QApplication, QCheckBox, QComboBox, QHBoxLayout,
 
 HERE = Path(__file__).resolve().parent
 MODEL = HERE / "hand_landmarker.task"
+FACE_MODEL = HERE / "face_detector.tflite"
 
 # --- tuning ---------------------------------------------------------------
 POSE_STABLE_FRAMES = 3        # frames a pose must persist before it counts
@@ -62,9 +65,9 @@ SWIPE_COOLDOWN = 0.8          # seconds between tab switches
 TOGGLE_WINDOW = 2.5           # seconds to complete open-close-open-close (or 4-finger flashes)
 THUMB_TUCKED = 0.65           # thumb tip within this many palm sizes of the palm centre = tucked
 PINCH_DISTANCE = 0.25         # thumb-index tip gap (fraction of palm size) that counts as a pinch
-PINCH_INDEX_REACH = 0.75      # index tip at least this far from the wrist (palm sizes): not a fist
 PINCH_COOLDOWN = 0.6          # seconds before another pinch can toggle again
-PINCH_HOLD = 0.12             # pinch must be held this long (s), so passing fingers don't trigger it
+PINCH_HOLD = 0.0              # extra hold (s) beyond settling on the pose: real pinches lasted 0.17-0.37 s,
+                              # accidental ones are now ruled out by shape (thumb + index bend)
 READ_START_HOLD = 0.25        # reading mode: hold 2/3 fingers this long (s) before scrolling starts
 READ_RAMP = 0.4               # ...then ease up to full reading speed over this long (s)
 READ_BOTH_HANDS = 6.0         # both hands showing the same 2/3 fingers scroll this many times faster
@@ -73,27 +76,41 @@ READ_BOTH_START = 0.1         # both hands must match this long (s) before the b
 READ_BOTH_GRACE = 0.6         # ...and it survives frames where the second hand is lost this long (s)
 # Measured in a dim room (brightness ~50/255) with hands low in the frame: at 0.6 the
 # second hand was found in 0-40% of frames, at 0.35 in ~45%.
-# Reading mode direction per pose. Measured: a 3-finger hand held low in the frame
-# often reads as 4 or 5 straight fingers, so any 3+ fingers mean "up".
-READ_DIR = {"two": -1, "three": 1, "four": 1, "open": 1}
+# Reading mode direction per pose. Open hands and 4 fingers came up often by accident
+# (measured, held up to 1 s), so only 3 fingers mean "up".
+READ_DIR = {"two": -1, "three": 1}
 HAND_CONFIDENCE = 0.4         # MediaPipe detection / presence / tracking confidence
 WRIST_LOW = 0.97              # wrist below this (fraction of frame height): hint to raise hands
 # Measured: in a dim room (mean brightness ~50/255) brightening found a low, partly visible
 # hand in 56% of frames where the plain image found none.
 DARK_FRAME = 80               # frames darker than this (mean, 0-255) are brightened
 BRIGHTEN = np.array([255 * (i / 255) ** 0.5 for i in range(256)], np.uint8)   # gamma 2
+# Only your hands: each hand is matched to the nearest face, and kept only if that face
+# is yours (the largest when tracking starts, then followed). Measured 2026-12-14: your
+# wrists sat within -0.8..1.05 face widths sideways of your face and your palms were at
+# least 0.34 face widths long; hands of people around you were as small as 0.08.
+HAND_FACE_DX = 1.6            # wrist at most this many face widths sideways of your face
+HAND_FACE_MIN = 0.3           # palm length (wrist to middle knuckle) at least this x face width
+HAND_MIN_NO_FACE = 0.08       # with no face in view: palm length at least this (frame heights)
+FACE_MEMORY = 2.0             # keep using your last seen face this long (s) when it isn't found
 SAME_HAND = 0.5               # two detections closer than this (palm sizes) are one hand, seen twice
 CROSS_HOLD = 0.6              # index fingers crossed (X) this long (s) closes the app
 CROSS_INDEX_MAX_BEND = 60     # each index finger must be roughly straight (degrees of bend)
-# 2-finger pose, as finger bend in degrees (knuckle + middle joint, 0 = straight).
-# Measured on a real hand held upright, tilted sideways and pointing at the screen:
-# the ring finger is folded 100-185 deg and 25-135 deg more than index/middle, while
-# random finger movement stays within ~50 deg. (start = strict, keep going = loose)
-TWO_RING_BEND = (80, 60)      # ring finger bent at least this much
-TWO_RING_MARGIN = (20, 10)    # ...and this much more than index and middle
-TWO_INDEX_MAX = (70, 90)      # index bent at most this much
-TWO_MIDDLE_MAX = (130, 140)   # middle bent at most this much (looks bent when pointing at the camera)
-                              # (looser than 1.1: they bend a little while flicking)
+MIDDLE_HOLD = 1.0             # middle finger alone held up this long (s) closes the app
+# Finger poses, from finger bend in degrees (knuckle + middle joint, 0 = straight).
+# Measured on a real hand (calibration 2026-12-14): deliberate straight fingers bend
+# 7-55 deg, folded ones 95-190. Half-bent fingers (55-95) match no pose, so a hand
+# in a random, relaxed arrangement reads as "other" instead of a gesture.
+STRAIGHT = 55                 # a finger bent at most this much is straight...
+STRAIGHT_LOOSE = 65           # (middle finger in the 2-finger pose; it bends a little more)
+FOLDED = 95                   # ...and at least this much is folded
+FIST = 120                    # every finger folded at least this much: a fist
+                              # (also ring + pinky in the middle-finger pose: measured 153-174)
+THREE_PINKY = 80              # 3 fingers: the pinky only half-folds (measured from 82)
+# Pinch, measured: real pinches had a straight thumb (bend 11-13 deg) and a half-curled
+# index (76-90); a thumb resting on a curled index (accidental) bent 54-57 and 108-117.
+PINCH_THUMB_MAX = 35          # thumb bent at most this much
+PINCH_INDEX_BEND = (55, 100)  # index bent this much (curled to meet the thumb, not folded)
 
 
 # --- input injection ------------------------------------------------------
@@ -217,18 +234,6 @@ def _d(a, b):
     return ((a.x - b.x) ** 2 + (a.y - b.y) ** 2) ** 0.5
 
 
-def fingers_up(lm):
-    """Return [thumb, index, middle, ring, pinky] extended flags."""
-    wrist = lm[0]
-    up = []
-    # thumb: tip farther from pinky base than the thumb IP joint, and away from palm
-    palm = _d(lm[0], lm[9])
-    up.append(_d(lm[4], lm[17]) > _d(lm[3], lm[17]) and _d(lm[4], lm[5]) > 0.35 * palm)
-    for tip, pip in ((8, 6), (12, 10), (16, 14), (20, 18)):
-        up.append(_d(lm[tip], wrist) > _d(lm[pip], wrist) * 1.1)
-    return up
-
-
 def _d3(a, b):
     return ((a.x - b.x) ** 2 + (a.y - b.y) ** 2 + (a.z - b.z) ** 2) ** 0.5
 
@@ -248,11 +253,9 @@ def _bend(lm, mcp, pip, dip):
     return (180 - _angle(lm[0], lm[mcp], lm[pip])) + (180 - _angle(lm[mcp], lm[pip], lm[dip]))
 
 
-def _is_two(lm, strict):
-    k = 0 if strict else 1
-    i, m, r = _bend(lm, 5, 6, 7), _bend(lm, 9, 10, 11), _bend(lm, 13, 14, 15)
-    return (r >= TWO_RING_BEND[k] and r - max(i, m) >= TWO_RING_MARGIN[k]
-            and i <= TWO_INDEX_MAX[k] and m <= TWO_MIDDLE_MAX[k])
+def finger_bends(lm):
+    """Bend of index, middle, ring and pinky, in degrees."""
+    return [_bend(lm, a, a + 1, a + 2) for a in (5, 9, 13, 17)]
 
 
 def _segments_cross(a1, a2, b1, b2):
@@ -277,30 +280,55 @@ def crossed_index_fingers(h1, h2):
 
 
 def strict_two(lm):
-    """A deliberate 2-finger pose (index + middle out, ring folded), held upright,
-    tilted or pointing at the screen. Required to *start* scrolling."""
-    return _is_two(lm, strict=True)
+    """The 2-finger pose (index + middle out, ring folded). Required to start scrolling."""
+    return classify(lm) == "two"
 
 
 def classify(lm):
+    """Name the hand's pose from clearly straight or clearly folded fingers; anything
+    in between is "other", so relaxed hands don't trigger gestures."""
     palm = _d(lm[0], lm[9])
-    # pinch: thumb and index tips touching, index reaching out (not curled into a fist)
-    if _d3(lm[4], lm[8]) < PINCH_DISTANCE * palm and _d(lm[8], lm[0]) > PINCH_INDEX_REACH * palm:
+    i, m, r, p = finger_bends(lm)
+    thumb = (180 - _angle(lm[1], lm[2], lm[3])) + (180 - _angle(lm[2], lm[3], lm[4]))
+    # middle finger alone (before pinch: the thumb often rests on the folded index)
+    if m <= STRAIGHT and i >= FOLDED and min(r, p) >= FIST:
+        return "middle"
+    if (_d3(lm[4], lm[8]) < PINCH_DISTANCE * palm and thumb <= PINCH_THUMB_MAX
+            and PINCH_INDEX_BEND[0] <= i <= PINCH_INDEX_BEND[1]):
         return "pinch"
     # two: index + middle out, ring folded; the pinky is ignored (often loosely curled)
-    if _is_two(lm, strict=False):
+    if i <= STRAIGHT and m <= STRAIGHT_LOOSE and r >= FOLDED:
         return "two"
-    _, i, m, r, p = fingers_up(lm)
-    if i and m and r and p:
+    if max(i, m, r) <= STRAIGHT and p >= THREE_PINKY:
+        return "three"
+    if max(i, m, r, p) <= STRAIGHT:
         # measured: tucked thumb sits ~0.2 palm sizes from the palm centre, spread ~0.9
         centre = [sum(c) / 5 for c in zip(*((lm[k].x, lm[k].y) for k in (0, 5, 9, 13, 17)))]
         thumb_gap = ((lm[4].x - centre[0]) ** 2 + (lm[4].y - centre[1]) ** 2) ** 0.5
         return "four" if thumb_gap < THUMB_TUCKED * palm else "open"
-    if not (i or m or r or p):
+    if min(i, m, r, p) >= FIST:
         return "fist"
-    if i and m and r and not p:
-        return "three"
     return "other"
+
+
+def my_hands(hands, faces, me, aspect):
+    """The hands that belong to you. faces: (centre x, width in frame heights) of the
+    faces in view; me: yours, or None if not known."""
+    def palm(h):
+        return math.hypot((h[0].x - h[9].x) * aspect, h[0].y - h[9].y)
+    if me is None:
+        return [h for h in hands if palm(h) >= HAND_MIN_NO_FACE]
+
+    def away(h, face):            # sideways distance from a face, in its own widths
+        return abs(h[0].x - face[0]) * aspect / face[1]
+    # other people's faces; one overlapping yours is your face detected twice
+    others = [f for f in faces if abs(f[0] - me[0]) * aspect >= me[1]]
+    keep = []
+    for h in hands:
+        if (away(h, me) <= HAND_FACE_DX and palm(h) >= HAND_FACE_MIN * me[1]
+                and all(away(h, f) >= away(h, me) for f in others)):
+            keep.append(h)
+    return keep
 
 
 # --- scroll stroke tracking ------------------------------------------------
@@ -500,6 +528,12 @@ class GestureWorker(QThread):
                 min_hand_presence_confidence=HAND_CONFIDENCE,
                 min_tracking_confidence=HAND_CONFIDENCE,
             ))
+        face_detector = None          # optional: without the model every large hand counts
+        if FACE_MODEL.exists():
+            face_detector = vision.FaceDetector.create_from_options(vision.FaceDetectorOptions(
+                base_options=BaseOptions(model_asset_path=str(FACE_MODEL)),
+                running_mode=vision.RunningMode.VIDEO, min_detection_confidence=0.5))
+        me, me_seen = None, -1e9      # your face (centre x, width) and when it was last seen
 
         raw_pose, raw_count, pose = None, 0, None
         last_two = -1e9               # last time the 2-finger pose was seen
@@ -518,6 +552,7 @@ class GestureWorker(QThread):
         last_step_move = None
         prev_pose = None
         cross_since = None
+        middle_since = None
         main_wrist = None             # follow the same hand when two are in view
         read_dir, read_since = 0, 0.0 # reading mode: current direction and when it began
         both_since, both_last, boost = None, -1e9, 1.0   # both hands showing the pose; speed multiplier
@@ -535,22 +570,39 @@ class GestureWorker(QThread):
                 rgb = cv2.LUT(rgb, BRIGHTEN)
             now = time.monotonic()
             frame_dt, last_frame = min(now - last_frame, 0.1), now
-            res = landmarker.detect_for_video(
-                mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb),
-                int((now - t0) * 1000))
+            mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+            ts = int((now - t0) * 1000)
+            res = landmarker.detect_for_video(mp_img, ts)
+            aspect = rgb.shape[1] / rgb.shape[0]
+            faces = []
+            if face_detector is not None:
+                for d in face_detector.detect_for_video(mp_img, ts).detections:
+                    b = d.bounding_box
+                    faces.append(((b.origin_x + b.width / 2) / rgb.shape[1], b.width / rgb.shape[0]))
+            if faces:                 # yours: the one nearest your last position, else the largest
+                if me is not None and now - me_seen < FACE_MEMORY:
+                    near = min(faces, key=lambda f: abs(f[0] - me[0]))
+                    me = near if abs(near[0] - me[0]) * aspect < me[1] else max(faces, key=lambda f: f[1])
+                else:
+                    me = max(faces, key=lambda f: f[1])
+                me_seen = now
+            elif now - me_seen >= FACE_MEMORY:
+                me = None
+            hands = my_hands(res.hand_landmarks, faces, me, aspect)
+            ignored = len(res.hand_landmarks) - len(hands)
 
-            if not res.hand_landmarks:
+            if not hands:
                 raw_pose, raw_count, pose = None, 0, None
                 strict_since = None
                 pending.clear()       # the hand left the frame: that was no flick
                 if now - last_hand > HAND_LOST_RESET:
                     self.scroll.reset()
                 swipe_hist.clear()
-                self.status.emit("Paused · no hand" if self.paused else "No hand")
+                self.status.emit(("Paused · no hand" if self.paused else "No hand")
+                                 + (" · ignoring other hands" if ignored else ""))
                 self._emit_preview(rgb, None)
                 continue
 
-            hands = res.hand_landmarks
             # --- close the app: index fingers crossed in an X, held -------------
             if len(hands) >= 2 and crossed_index_fingers(hands[0], hands[1]):
                 cross_since = cross_since or now
@@ -578,6 +630,20 @@ class GestureWorker(QThread):
             raw_pose = p
             if raw_count >= POSE_STABLE_FRAMES:
                 pose = p
+
+            # --- close the app: middle finger alone, held ----------------
+            if pose == "middle":
+                middle_since = middle_since or now
+                held = now - middle_since
+                self.status.emit("🖕 Hold to close…" if held < MIDDLE_HOLD else "Closing")
+                if held >= MIDDLE_HOLD:
+                    self.event.emit("Closing 🖕")
+                    self.quit_requested.emit()
+                    self.running = False
+                self._emit_preview(rgb, lm)
+                pending.clear()
+                continue
+            middle_since = None
 
             # Scroll mode: started by holding a deliberate 2-finger pose for
             # SCROLL_ENTRY_HOLD, then the fingertips are followed whatever the pose reads
@@ -621,7 +687,9 @@ class GestureWorker(QThread):
                     and now - pinch_since >= PINCH_HOLD and now - last_pinch > PINCH_COOLDOWN):
                 pinch_armed = False
                 last_pinch = now
-                threading.Thread(target=self._play_pause, daemon=True).start()
+                # reading mode: pinch switches windows (Alt+Tab) instead of play/pause
+                action = self._alt_tab if self.reading else self._play_pause
+                threading.Thread(target=action, daemon=True).start()
             # --- stop/resume: open-close twice ----------------------------
             while toggle_events and now - toggle_events[0] > TOGGLE_WINDOW:
                 toggle_events.popleft()
@@ -641,6 +709,8 @@ class GestureWorker(QThread):
                 label = "reading " + ("↓" if pose == "two" else "↑") + (" fast" if boost > 2 else "")
             if lm[0].y > WRIST_LOW:
                 label += " · raise hands higher"
+            if ignored:
+                label += " · ignoring other hands"
             self.status.emit(("Paused · " if self.paused else "Active · ") + label)
             self._emit_preview(rgb, lm, hands[1:])
             if self.paused:
@@ -699,6 +769,8 @@ class GestureWorker(QThread):
 
         cap.release()
         landmarker.close()
+        if face_detector is not None:
+            face_detector.close()
 
     def _play_pause(self):
         """Pinch action. Auto on Linux: over D-Bus, pause every MPRIS player that is
@@ -727,6 +799,10 @@ class GestureWorker(QThread):
                 return
         self.inj.combo("space")
         self.event.emit("Play / Pause (Space)")
+
+    def _alt_tab(self):
+        self.inj.combo("alt", "tab")
+        self.event.emit("Switch window (Alt+Tab)")
 
     def _switch(self, right):
         mod = "alt" if self.mode == "windows" else "ctrl"
@@ -884,6 +960,7 @@ class ControlWindow(QWidget):
 
         self.reading_cb = QCheckBox("Reading mode: 2 fingers ↓, 3 fingers ↑")
         self.reading_cb.setToolTip("Hold up 2 fingers to scroll down slowly, 3 to scroll up.\n"
+                                   "Pinch switches windows (Alt+Tab) instead of play/pause.\n"
                                    "3-finger tab swiping is off while this is on.")
         self.reading_cb.toggled.connect(self._reading_changed)
         lay.addWidget(self.reading_cb)

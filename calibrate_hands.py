@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Calibration recording for two-hand reading scroll. Shows the camera with
-instructions, and logs hand-tracking numbers (no images) to a JSON-lines file.
+"""Calibration recording. Shows the camera with instructions and logs hand and face
+tracking numbers (no images) to a JSON-lines file, to tune gesture thresholds.
 
   .venv/bin/python calibrate_hands.py OUT.jsonl
 """
 import json
+import math
 import subprocess
 import sys
 import time
@@ -19,35 +20,39 @@ from PyQt6.QtWidgets import QApplication, QLabel, QVBoxLayout, QWidget
 import hand_gestures as hg
 
 PHASES = [  # (name, seconds, instruction)
-    ("ready", 6, "Get ready: sit as you normally do when reading"),
-    ("one_two", 3, "ONE hand: 2 fingers up ✌"),
-    ("add_two", 6, "Keep it up, and ADD the other hand: 2 fingers ✌✌"),
-    ("rest1", 3, "Rest: lower both hands"),
-    ("both_two", 6, "Raise BOTH hands together: 2 fingers ✌✌"),
-    ("rest2", 3, "Rest: lower both hands"),
-    ("both_three", 6, "Raise BOTH hands together: 3 fingers 🤟🤟"),
+    ("ready", 10, "Get ready: sit as you normally do"),
+    ("two", 5, "ONE hand: 2 fingers up ✌ (reading scroll down)"),
+    ("three", 5, "ONE hand: 3 fingers up 🤟 (scroll up)"),
+    ("pinch", 6, "Pinch thumb + index together, a few times 👌"),
+    ("both_two", 5, "BOTH hands: 2 fingers ✌✌"),
+    ("open_fist", 5, "Open hand ✋ then fist ✊, twice"),
+    ("middle", 4, "Middle finger up 🖕 (close gesture)"),
+    ("random", 25, "NO gestures now: rest, type, touch your face, move your hands naturally"),
 ]
-import numpy as np
-BRIGHTEN = np.array([255 * (i / 255) ** 0.5 for i in range(256)], np.uint8)  # gamma 2
 
 
-def landmarker(conf):
-    return vision.HandLandmarker.create_from_options(vision.HandLandmarkerOptions(
-        base_options=BaseOptions(model_asset_path=str(hg.MODEL)),
-        running_mode=vision.RunningMode.VIDEO, num_hands=2,
-        min_hand_detection_confidence=conf, min_hand_presence_confidence=conf,
-        min_tracking_confidence=min(conf, 0.5)))
-
-
-def hand_info(lm, handed):
+def hand_info(lm, handed, aspect):
+    def ang(a, b, c):
+        return hg._angle(lm[a], lm[b], lm[c])
+    # palm normal (z of index-base x pinky-base, from the wrist): sign says palm or back
+    # toward the camera, flipped for left/right hands
+    v1 = ((lm[5].x - lm[0].x) * aspect, lm[5].y - lm[0].y)
+    v2 = ((lm[17].x - lm[0].x) * aspect, lm[17].y - lm[0].y)
+    cross = v1[0] * v2[1] - v1[1] * v2[0]
     return {
         "handed": handed[0].category_name, "score": round(handed[0].score, 2),
         "pose": hg.classify(lm), "strict_two": hg.strict_two(lm),
         "bend": [round(hg._bend(lm, a, a + 1, a + 2)) for a in (5, 9, 13, 17)],
-        "up": hg.fingers_up(lm),
+        "thumb": round((180 - ang(1, 2, 3)) + (180 - ang(2, 3, 4))),
         "pinch": round(hg._d3(lm[4], lm[8]) / hg._d(lm[0], lm[9]), 2),
         "wrist": [round(lm[0].x, 3), round(lm[0].y, 3)],
-        "palm": round(hg._d(lm[0], lm[9]), 3),
+        "tips_y": round(min(lm[i].y for i in (8, 12, 16, 20)), 3),
+        "palm_len": round(math.hypot((lm[0].x - lm[9].x) * aspect, lm[0].y - lm[9].y), 3),
+        "palm_w": round(math.hypot((lm[5].x - lm[17].x) * aspect, lm[5].y - lm[17].y), 3),
+        "cross": round(cross / (math.hypot(*v1) * math.hypot(*v2) or 1), 2),
+        "thumb_gap": round(math.hypot(lm[4].x - sum(lm[k].x for k in (0, 5, 9, 13, 17)) / 5,
+                                      lm[4].y - sum(lm[k].y for k in (0, 5, 9, 13, 17)) / 5)
+                           / hg._d(lm[0], lm[9]), 2),
     }
 
 
@@ -59,6 +64,7 @@ class Rec(QWidget):
         self.text = QLabel()
         self.text.setStyleSheet("font-size: 30px; font-weight: 600; padding: 8px;")
         self.text.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.text.setWordWrap(True)
         self.view = QLabel()
         lay = QVBoxLayout(self)
         lay.addWidget(self.text)
@@ -68,7 +74,15 @@ class Rec(QWidget):
         self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
         subprocess.run(["v4l2-ctl", "-d", "/dev/video0", "-c", "exposure_dynamic_framerate=0"],
                        capture_output=True)
-        self.lm_app, self.lm_low = landmarker(0.4), landmarker(0.4)  # raw vs brightened frames
+        c = hg.HAND_CONFIDENCE
+        self.hands = vision.HandLandmarker.create_from_options(vision.HandLandmarkerOptions(
+            base_options=BaseOptions(model_asset_path=str(hg.MODEL)),
+            running_mode=vision.RunningMode.VIDEO, num_hands=2,
+            min_hand_detection_confidence=c, min_hand_presence_confidence=c,
+            min_tracking_confidence=c))
+        self.faces = vision.FaceDetector.create_from_options(vision.FaceDetectorOptions(
+            base_options=BaseOptions(model_asset_path=str(hg.HERE / "face_detector.tflite")),
+            running_mode=vision.RunningMode.VIDEO, min_detection_confidence=0.5))
         self.out = open(out, "w", buffering=1)
         self.t0 = time.monotonic()
         self.timer = QTimer(self)
@@ -96,21 +110,29 @@ class Rec(QWidget):
             return
         img = cv2.flip(img, 1)
         rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
-        ts = int(t * 1000)
+        bright = float(rgb.mean())
+        if bright < hg.DARK_FRAME:          # same input as the app
+            rgb = cv2.LUT(rgb, hg.BRIGHTEN)
+        h, w, _ = rgb.shape
         mpi = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
-        a = self.lm_app.detect_for_video(mpi, ts)
-        b = self.lm_low.detect_for_video(mp.Image(image_format=mp.ImageFormat.SRGB, data=cv2.LUT(rgb, BRIGHTEN)), ts)
-        rec = {"t": round(t, 3), "phase": name,
-               "hands": [hand_info(lm, h) for lm, h in zip(a.hand_landmarks, a.handedness)],
-               "n_low": len(b.hand_landmarks),
-               "poses_low": [hg.classify(lm) for lm in b.hand_landmarks],
-               "bright": round(float(rgb.mean()), 1)}
+        ts = int(t * 1000)
+        hr = self.hands.detect_for_video(mpi, ts)
+        fr = self.faces.detect_for_video(mpi, ts)
+        faces = [{"w": round(d.bounding_box.width / h, 3), "h": round(d.bounding_box.height / h, 3),
+                  "cx": round((d.bounding_box.origin_x + d.bounding_box.width / 2) / w, 3),
+                  "cy": round((d.bounding_box.origin_y + d.bounding_box.height / 2) / h, 3),
+                  "score": round(d.categories[0].score, 2)} for d in fr.detections]
+        rec = {"t": round(t, 3), "phase": name, "bright": round(bright, 1), "faces": faces,
+               "hands": [hand_info(lm, hd, w / h) for lm, hd in zip(hr.hand_landmarks, hr.handedness)]}
         self.out.write(json.dumps(rec) + "\n")
         self.text.setText(f"{msg}   ({left:.0f}s)")
-        for lm in a.hand_landmarks:
+        for lm in hr.hand_landmarks:
             for p in lm:
-                cv2.circle(rgb, (int(p.x * 640), int(p.y * 480)), 3, (0, 255, 120), -1)
-        h, w, _ = rgb.shape
+                cv2.circle(rgb, (int(p.x * w), int(p.y * h)), 3, (0, 255, 120), -1)
+        for d in fr.detections:
+            b = d.bounding_box
+            cv2.rectangle(rgb, (b.origin_x, b.origin_y),
+                          (b.origin_x + b.width, b.origin_y + b.height), (255, 150, 0), 2)
         self.view.setPixmap(QPixmap.fromImage(QImage(rgb.data, w, h, 3 * w, QImage.Format.Format_RGB888).copy()))
 
 

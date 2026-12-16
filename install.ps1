@@ -21,6 +21,11 @@ if (-not (Test-Path "hand_landmarker.task")) {
     Invoke-WebRequest -UseBasicParsing -OutFile "hand_landmarker.task" `
         "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task"
 }
+if (-not (Test-Path "face_detector.tflite")) {
+    Write-Host "Downloading face detection model (tells your hands from other people's)..."
+    Invoke-WebRequest -UseBasicParsing -OutFile "face_detector.tflite" `
+        "https://storage.googleapis.com/mediapipe-models/face_detector/blaze_face_short_range/float16/latest/blaze_face_short_range.tflite"
+}
 
 $shell = New-Object -ComObject WScript.Shell
 $targets = @(

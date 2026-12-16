@@ -19,6 +19,11 @@ if [ ! -f hand_landmarker.task ]; then
   curl -sSfL -o hand_landmarker.task \
     https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task
 fi
+if [ ! -f face_detector.tflite ]; then
+  echo "Downloading face detection model (tells your hands from other people's)..."
+  curl -sSfL -o face_detector.tflite \
+    https://storage.googleapis.com/mediapipe-models/face_detector/blaze_face_short_range/float16/latest/blaze_face_short_range.tflite
+fi
 
 echo "Granting access to /dev/uinput (needs sudo)..."
 echo 'KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uinput"' |
